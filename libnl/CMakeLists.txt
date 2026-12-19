@@ -123,3 +123,13 @@ add_library(${PROJECT_NAME}
 target_include_directories(${PROJECT_NAME}
     PUBLIC ${PROJECT_SOURCE_DIR}/include
 )
+
+# This libnl predates current kernel UAPI headers: Linux 6.3 dropped the CBQ and dsmark qdisc
+# definitions libnl still implements and added SNMP counters libnl statically asserts against,
+# and Linux 7.x added IDIAG_TIMER_* names that clash with libnl's own. include/compat redirects
+# <linux/pkt_sched.h>, <linux/snmp.h> and <linux/inet_diag.h> to the copies bundled in
+# include/linux-private. Only these headers are redirected: putting all of linux-private first
+# on the include path clashes with the C library's own network headers.
+target_include_directories(${PROJECT_NAME}
+    BEFORE PRIVATE ${PROJECT_SOURCE_DIR}/include/compat
+)

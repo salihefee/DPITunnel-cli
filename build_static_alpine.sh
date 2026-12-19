@@ -1,6 +1,6 @@
-#!/bin/ash
+#!/bin/sh
+set -e
 
-apk update
-apk add build-base cmake openssl openssl-dev openssl-libs-static linux-headers
-cmake -B./build -DCMAKE_BUILD_TYPE=RELEASE -DSTATIC_BINARY=true .
-make -C ./build -j $(nproc)
+apk add --no-cache build-base cmake openssl-dev openssl-libs-static linux-headers
+cmake -B ./build -DCMAKE_BUILD_TYPE=Release -DSTATIC_BINARY=true .
+cmake --build ./build -j "$(nproc)"

@@ -270,7 +270,7 @@ int resolve_host_over_doh(const std::string &host, std::string &ip) {
     };
 
     std::string response_string;
-    httplib::Result res = cli.Get(path.c_str());
+    httplib::Result res = cli.Get(path, headers);
     if (res && res->status == 200)
         response_string = res->body;
     else {

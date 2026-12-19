@@ -479,20 +479,14 @@ int run_autoconf() {
         return -1;
 
     if (is_https) {
-        // Init openssl
-        SSL_library_init();
-        OpenSSL_add_all_algorithms();
-        SSL_load_error_strings();
-        ERR_load_BIO_strings();
-        ERR_load_crypto_strings();
-
+        // OpenSSL 1.1+ initializes itself; no explicit library init needed
         store = gen_x509_store();
         if (store == NULL) {
             std::cout << "Failed to parse CA Bundle" << std::endl;
             return -1;
         }
 
-        ctx = SSL_CTX_new(SSLv23_method());
+        ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx) {
             std::cout << "Failed to init SSL context" << std::endl;
             return -1;

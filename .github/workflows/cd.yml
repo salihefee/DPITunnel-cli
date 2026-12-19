@@ -5,6 +5,9 @@ on:
     types: [created]
   push:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,32 +15,35 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            platform: linux/amd64
           - arch: x86
+            platform: linux/386
           - arch: armhf
+            platform: linux/arm/v6
           - arch: arm64
+            platform: linux/arm64
     name: Build on ${{ matrix.arch }}
     steps:
       - name: Git Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
 
-      - name: Setup Docker
-        run: |
-          docker run --rm --privileged multiarch/qemu-user-static:register --reset
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
 
       - name: Build
         run: |
-          docker run --workdir /github/workspace --rm --entrypoint "./build_static_alpine.sh" -v "$(pwd)":"/github/workspace" multiarch/alpine:${{ matrix.arch }}-v3.14
+          docker run --rm --platform ${{ matrix.platform }} --workdir /github/workspace -v "$(pwd)":"/github/workspace" --entrypoint "./build_static_alpine.sh" alpine:3.25
 
       - name: Upload Binary
         if: github.event_name != 'release'
-        uses: actions/upload-artifact@v2
+        uses: actions/upload-artifact@v7
         with:
           name: dpitunnel-cli-${{ matrix.arch }}
           path: build/DPITunnel-cli-exec
 
       - name: Upload Binary to Release
         if: github.event_name == 'release'
-        uses: svenstaro/upload-release-action@2.2.1
+        uses: svenstaro/upload-release-action@2.11.5
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: build/DPITunnel-cli-exec
