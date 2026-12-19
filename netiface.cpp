@@ -43,18 +43,25 @@ struct Wifi {
     std::string ssid;
 };
 
-void parse_rtattr(struct rtattr *tb[], int max, struct rtattr *rta, int len) {
-    memset(tb, 0, sizeof(struct rtattr *) * (max + 1));
-
-    while (RTA_OK(rta, len)) {
-        if (rta->rta_type <= max)
-            tb[rta->rta_type] = rta;
-
-        rta = RTA_NEXT(rta, len);
-    }
+// Network the daemon's traffic currently goes out on, as "<iface>" or "<iface>:<wifi_name>".
+// Empty when there's no usable network.
+static std::string current_network_key() {
+    std::string iface = get_current_iface_name();
+    if (iface.empty())
+        return "";
+    std::string wifi_ap = get_current_wifi_name(iface);
+    return wifi_ap.empty() ? iface : iface + ':' + wifi_ap;
 }
 
-// Monitor when client changes interfaces. We need it to change profiles according to current net interface
+// Monitor network changes and switch to the profile for the network now in use.
+//
+// Reacting only to new default routes is not enough on Android: every network keeps its own
+// routing table, so a network that is already up (mobile data while on Wi-Fi, a background
+// network, a VPN) can become the default without any route being added, and routes added to a
+// network that isn't the default would wrongly switch profiles. Instead, any change to routes,
+// routing rules (which is how Android picks the default network) or addresses triggers a
+// re-check of the interface our own traffic is routed through. Changes come in bursts, so the
+// re-check waits until the network has been quiet for a moment.
 void route_monitor_thread() {
     int sock;
     if ((sock = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)) < 0) {
@@ -65,7 +72,8 @@ void route_monitor_thread() {
     struct sockaddr_nl addr;
     memset(&addr, 0, sizeof(addr));
     addr.nl_family = AF_NETLINK;
-    addr.nl_groups = RTMGRP_IPV4_ROUTE;
+    addr.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE |
+                     (1 << (RTNLGRP_IPV4_RULE - 1));
 
     if (bind(sock, (struct sockaddr *) &addr, sizeof(addr)) == -1) {
         std::cerr << "Failed to bind netlink socket. Errno: " << std::strerror(errno) << std::endl;
@@ -73,7 +81,7 @@ void route_monitor_thread() {
         return;
     }
 
-    // Make sokcet non-blocking
+    // Make socket non-blocking, so a burst of messages can be drained
     if (fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK) == -1) {
         std::cerr << "Failed to make netlink socket non-blocking. Errno: " << std::strerror(errno)
                   << std::endl;
@@ -81,9 +89,7 @@ void route_monitor_thread() {
         return;
     }
 
-    struct nlmsghdr *nlh;
     std::string buffer(8192, '\x00');
-    nlh = (struct nlmsghdr *) &buffer[0];
 
     struct pollfd fds[2];
 
@@ -95,69 +101,70 @@ void route_monitor_thread() {
     fds[1].fd = Interrupt_pipe[0];
     fds[1].events = POLLIN;
 
-    // Set poll() timeout
-    int timeout = -1;
+    // How long the network has to stay quiet before re-checking it
+    const int settle_ms = 750;
 
-    int len;
+    std::string current_key = current_network_key();
+    bool pending = false;
+
     while (!stop_flag.load()) {
-        int ret = poll(fds, 2, timeout);
+        int ret = poll(fds, 2, pending ? settle_ms : -1);
 
-        // Check state
         if (ret == -1) {
+            if (errno == EINTR)
+                continue;
             std::cerr << "Poll error. Errno:" << std::strerror(errno) << std::endl;
             break;
-        } else if (ret == 0)
-            continue; // Timeout happened
-        else {
-            if (fds[0].revents & POLLERR ||
-                fds[0].revents & POLLHUP ||
-                fds[0].revents & POLLNVAL)
-                break;
-
-            // Process netlink socket
-            if (fds[0].revents & POLLIN) {
-                len = recv(sock, nlh, buffer.size(), 0);
-                if (len <= 0) {
-                    std::cerr << "Netlink socket receive error. Errno: " << std::strerror(errno)
-                              << std::endl;
-                    break;
-                }
-                while ((NLMSG_OK(nlh, len)) && (nlh->nlmsg_type != NLMSG_DONE)) {
-                    if (nlh->nlmsg_type == RTM_NEWROUTE) {
-                        // Check is it default route
-                        struct rtattr *tb[RTA_MAX + 1];
-                        struct rtmsg *r = (struct rtmsg *) NLMSG_DATA(nlh);
-                        parse_rtattr(tb, RTA_MAX, RTM_RTA(r),
-                                     nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*r)));
-                        if (!tb[RTA_DST] && !r->rtm_dst_len && tb[RTA_OIF]) {
-                            std::cout << "Detected network changes. Changing profile..."
-                                      << std::endl;
-
-                            char iface_c_str[IF_NAMESIZE];
-                            if_indextoname(*(int *) RTA_DATA(tb[RTA_OIF]), iface_c_str);
-                            std::string iface = std::string(iface_c_str);
-
-                            std::string wifi_ap = get_current_wifi_name(iface);
-
-                            std::cout << "Netiface: " << iface;
-                            if (!wifi_ap.empty())
-                                std::cout << ", Wi-Fi point name: " << wifi_ap;
-                            std::cout << std::endl;
-
-                            std::string temp;
-                            if (change_profile(iface, wifi_ap, &temp) == 0)
-                                std::cout << "Current profile: " << temp << std::endl;
-                            else
-                                std::cerr << "Failed to change profile" << std::endl;
-                        }
-                    }
-                    nlh = NLMSG_NEXT(nlh, len);
-                }
-            }
-
-            fds[0].revents = 0;
-            fds[1].revents = 0;
         }
+
+        if (ret == 0) {
+            // Network has settled: re-check what we route through now
+            pending = false;
+            std::string key = current_network_key();
+            if (key == current_key)
+                continue;
+            current_key = key;
+
+            std::string iface = key.substr(0, key.find(':'));
+            std::string wifi_ap = key.find(':') == std::string::npos ? "" : key.substr(key.find(':') + 1);
+
+            std::cout << "Detected network change. Netiface: " << (iface.empty() ? "none" : iface);
+            if (!wifi_ap.empty())
+                std::cout << ", Wi-Fi point name: " << wifi_ap;
+            std::cout << std::endl;
+
+            std::string temp;
+            if (change_profile(iface, wifi_ap, &temp) == 0)
+                std::cout << "Current profile: " << temp << std::endl;
+            else
+                std::cerr << "Failed to change profile" << std::endl;
+            continue;
+        }
+
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+            break;
+
+        if (fds[0].revents & POLLIN) {
+            // Drain everything queued. What changed doesn't matter, only that something did.
+            // ENOBUFS means messages were dropped in a burst, which is a change too.
+            while (true) {
+                ssize_t len = recv(sock, &buffer[0], buffer.size(), 0);
+                if (len > 0) {
+                    pending = true;
+                    continue;
+                }
+                if (len == -1 && errno == ENOBUFS) {
+                    pending = true;
+                    continue;
+                }
+                if (len == -1 && errno == EINTR)
+                    continue;
+                break; // EAGAIN: drained
+            }
+        }
+
+        fds[0].revents = 0;
+        fds[1].revents = 0;
     }
 
     close(sock);

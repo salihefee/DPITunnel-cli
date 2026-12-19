@@ -46,7 +46,7 @@ const std::string HELP_PAGE(
         "  --profile=[<net_interface_name>\n"
         "  \t[:<wifi_name>]]|[default]\t\tsettings for a specific connection\n"
         "  --help\t\t\t\t\tshow this message\n"
-        "  --pid=<file>\t\t\t\t\twrite pid to file in daemon mode\n"
+        "  --pid=<file>\t\t\t\t\twrite pid to file in daemon mode, and the active profile to <file>.profile\n"
         "  --ip=<ip>\t\t\t\t\tIP to bind the http proxy. Default: 0.0.0.0\n"
         "  --port=<port>\t\t\t\t\tport to bind http proxy. Default: 8080\n"
         "  --whitelist=<filename>\t\t\tdon't apply circumvention tricks to IPs and domains from supplied text file\n"
@@ -803,7 +803,12 @@ int main(int argc, char *argv[]) {
             return -1; //exit_failure();
     }
 
-    if (Profile.doh)
+    // Any profile can become active when the network changes, so load the CA bundle if any of
+    // them uses DoH, not just the one chosen now
+    bool any_doh = Profile.doh;
+    for (const auto &entry: Profiles)
+        any_doh = any_doh || entry.second.doh;
+    if (any_doh)
         if (load_ca_bundle() == -1)
             return -1; //exit_failure();
 
@@ -855,6 +860,11 @@ int main(int argc, char *argv[]) {
                 file.close();
             }
         }
+        // The profile state was written before forking: write it again with our new pid
+        if (!Profiles.empty()) {
+            std::string iface = get_current_iface_name();
+            change_profile(iface, iface.empty() ? "" : get_current_wifi_name(iface));
+        }
     }
 
     // Start route monitor thread to correctly change profiles
@@ -879,6 +889,8 @@ int main(int argc, char *argv[]) {
     // Deinit
     std::cout << "Quitting..." << std::endl;
     if (t1.joinable()) t1.join();
+    if (!profile_state_file().empty())
+        std::remove(profile_state_file().c_str());
     close(server_socket);
 
     return 0;
